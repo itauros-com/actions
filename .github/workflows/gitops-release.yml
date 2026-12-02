@@ -1,0 +1,265 @@
+# Reusable: the pull request that deploys a release on a GitOps repository. The release's tag
+# goes into the values files that deploy it; the pull request proposes it, its merge deploys it.
+#
+# One pull request per component, on the branch release/<component>: a later release of the
+# component updates it (a new rc replaces the one waiting), a closed one skips its version and
+# the next release opens another. Run it from the release job, and by hand for any other
+# version (a rollback, a version skipped): the tag is checked against the calling repository's
+# GitHub releases.
+#
+# The calling repository has:
+#   - a GitHub release for every tag it deploys;
+#   - a GitHub App installed on the GitOps repository only, with Contents and Pull requests
+#     read and write: its client id (input) and private key (secret). The job's own token reads
+#     the calling repository only; the App's token is limited to the GitOps repository.
+#
+# values: one line per value that takes the tag, `<file> <yq path>`. The value is a tag
+# (v1.2.3) or an image reference that ends in one (registry/name:v1.2.3); only the tag changes,
+# on the value's own line, so the file's comments and layout stay as they are.
+#
+# after: the components whose pull request goes first, comma-separated (backend). While one of
+# them is open, this pull request is opened as a draft, or turned into one: mark it ready once
+# the first is deployed.
+#
+# A tag older than the deployed one (the first value's) is a rollback: the pull request says so.
+# A tag already deployed changes nothing: no pull request.
+#
+# The runner has git, gh and mikefarah's yq v4, as GitHub's runners do. The caller grants
+# `contents: read`.
+name: gitops-release
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: The GitOps repository (owner/name).
+        type: string
+        required: true
+      component:
+        description: What the release deploys, a name for the branch release/<component> and the pull request's title (backend).
+        type: string
+        required: true
+      values:
+        description: The values that take the tag, one per line, `<file> <yq path>`.
+        type: string
+        required: true
+      tag:
+        description: The release to deploy; empty, the calling repository's latest release.
+        type: string
+        default: ""
+      after:
+        description: The components whose open pull request makes this one a draft, comma-separated.
+        type: string
+        default: ""
+      client-id:
+        description: The GitHub App's client id.
+        type: string
+        required: true
+      runs-on:
+        description: The runner label.
+        type: string
+        default: ubuntu-24.04
+    secrets:
+      private-key:
+        description: The GitHub App's private key.
+        required: true
+    outputs:
+      pull-request:
+        description: The pull request's URL, empty when the tag was already deployed.
+        value: ${{ jobs.pull-request.outputs.url }}
+
+permissions: {}
+
+jobs:
+  pull-request:
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: read
+    # One run at a time per component: the branch is force-pushed.
+    concurrency:
+      group: gitops-release-${{ inputs.repository }}-${{ inputs.component }}
+      cancel-in-progress: false
+    outputs:
+      url: ${{ steps.pr.outputs.url }}
+    steps:
+      - id: release
+        name: the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          REPOSITORY: ${{ inputs.repository }}
+          COMPONENT: ${{ inputs.component }}
+        run: |
+          if [[ ! $REPOSITORY =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::repository: '$REPOSITORY' is not owner/name"
+            exit 1
+          fi
+          if [[ ! $COMPONENT =~ ^[a-z0-9][a-z0-9_.-]*$ ]]; then
+            echo "::error::component: '$COMPONENT' is not a lowercase name"
+            exit 1
+          fi
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')
+            if [ -z "$TAG" ]; then
+              echo "::error::$GH_REPO has no release"
+              exit 1
+            fi
+          fi
+          if [[ ! $TAG =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "::error::tag: '$TAG' is not a tag"
+            exit 1
+          fi
+          if ! url=$(gh release view "$TAG" --json url,isDraft --jq 'select(.isDraft | not) | .url') || [ -z "$url" ]; then
+            echo "::error::$GH_REPO has no published release $TAG"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "url=$url"
+            echo "owner=${REPOSITORY%%/*}"
+            echo "name=${REPOSITORY#*/}"
+          } >> "$GITHUB_OUTPUT"
+
+      # Pinned by commit: it holds the App's key. (actionlint's metadata for @v3 also predates
+      # client-id.)
+      - id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.client-id }}
+          private-key: ${{ secrets.private-key }}
+          owner: ${{ steps.release.outputs.owner }}
+          repositories: ${{ steps.release.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository }}
+          token: ${{ steps.app.outputs.token }}
+          path: gitops
+
+      - id: pr
+        name: the pull request
+        working-directory: gitops
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ inputs.repository }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          COMPONENT: ${{ inputs.component }}
+          VALUES: ${{ inputs.values }}
+          AFTER: ${{ inputs.after }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # older A B: A comes before B in semver order (a prerelease before its version).
+          older() {
+            local a=${1#v} b=${2#v}
+            local ab=${a%%-*} bb=${b%%-*}
+            if [ "$ab" != "$bb" ]; then
+              [ "$(printf '%s\n%s\n' "$ab" "$bb" | sort -V | head -1)" = "$ab" ]
+              return
+            fi
+            [ "$a" != "$ab" ] || return 1
+            [ "$b" != "$bb" ] || return 0
+            [ "$a" != "$b" ] && [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -1)" = "$a" ]
+          }
+
+          base=$(git rev-parse --abbrev-ref HEAD)
+          branch="release/$COMPONENT"
+          deployed=""
+          rows=()
+          while read -r file path rest; do
+            [ -n "$file" ] || continue
+            if [ -z "$path" ] || [ -n "$rest" ]; then
+              echo "::error::values: '$file $path $rest' is not '<file> <yq path>'"
+              exit 1
+            fi
+            if ! cur=$(yq -e "$path" "$file"); then
+              echo "::error::$file has no value at $path"
+              exit 1
+            fi
+            line=$(yq "($path) | line" "$file")
+            case $cur in
+              *:*) new="${cur%:*}:$TAG" ;;
+              *) new=$TAG ;;
+            esac
+            old=${cur##*:}
+            [ -n "$deployed" ] || deployed=$old
+            if ! awk -v n="$line" -v old="$cur" -v new="$new" '
+                NR == n { i = index($0, old); if (!i) exit 3; $0 = substr($0, 1, i - 1) new substr($0, i + length(old)) }
+                { print }' "$file" > "$file.tmp"; then
+              echo "::error::$file:$line does not hold $path's value"
+              exit 1
+            fi
+            mv "$file.tmp" "$file"
+            if [ "$(yq "$path" "$file")" != "$new" ]; then
+              echo "::error::$file: $path is not $new after the change"
+              exit 1
+            fi
+            rows+=("| \`$file\` | \`$path\` | \`$old\` | \`$TAG\` |")
+          done <<<"$VALUES"
+          if [ "${#rows[@]}" = 0 ]; then
+            echo "::error::values: no value"
+            exit 1
+          fi
+
+          if git diff --quiet; then
+            echo "$TAG is already on $GH_REPO's $base: nothing to deploy" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # A draft while a component that goes first has its pull request open.
+          blockers=()
+          IFS=, read -ra firsts <<<"$AFTER"
+          for first in "${firsts[@]}"; do
+            first=${first// /}
+            [ -n "$first" ] || continue
+            open=$(gh pr list --head "release/$first" --state open --json url --jq '.[0].url // empty')
+            [ -z "$open" ] || blockers+=("$open")
+          done
+
+          {
+            echo "Deploys [$TAG]($RELEASE_URL) of \`$GITHUB_REPOSITORY\`."
+            echo
+            echo "| File | Value | From | To |"
+            echo "|---|---|---|---|"
+            printf '%s\n' "${rows[@]}"
+            if older "$TAG" "$deployed"; then
+              echo
+              echo "> [!WARNING]"
+              echo "> **A rollback**, from \`$deployed\` to \`$TAG\`: merge it only if what the releases in between changed (a migration, a configuration) still works with \`$TAG\`."
+            fi
+            if [ "${#blockers[@]}" -gt 0 ]; then
+              echo
+              echo "> [!IMPORTANT]"
+              echo "> **A draft**: deploy first $(printf '%s ' "${blockers[@]}"), then mark this one ready."
+            fi
+            echo
+            echo "Opened by [\`$GITHUB_REPOSITORY\`'s workflow]($RUN_URL). A later release of $COMPONENT updates this pull request; closing it skips \`$TAG\`."
+          } > "$RUNNER_TEMP/body.md"
+
+          bot="${APP_SLUG}[bot]"
+          id=$(gh api "/users/${bot}" --jq .id)
+          git config user.name "$bot"
+          git config user.email "${id}+${bot}@users.noreply.github.com"
+          title="chore($COMPONENT): $TAG"
+          git switch -q -c "$branch"
+          git commit -q -am "$title"
+          git push -q --force origin "$branch"
+
+          url=$(gh pr list --head "$branch" --state open --json url --jq '.[0].url // empty')
+          if [ -n "$url" ]; then
+            gh pr edit "$url" --title "$title" --body-file "$RUNNER_TEMP/body.md" >/dev/null
+            if [ "${#blockers[@]}" -gt 0 ] && [ "$(gh pr view "$url" --json isDraft --jq .isDraft)" = false ]; then
+              gh pr ready "$url" --undo
+            fi
+            echo "updated: $url" >> "$GITHUB_STEP_SUMMARY"
+          else
+            draft=()
+            [ "${#blockers[@]}" = 0 ] || draft=(--draft)
+            url=$(gh pr create --base "$base" --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body.md" "${draft[@]}")
+            echo "opened: $url" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
