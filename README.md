@@ -22,6 +22,7 @@ credential, nothing about a particular product or client.
 | [`ghcr-cleanup`](.github/workflows/ghcr-cleanup.yml) | The retention of a repository's GHCR images: per-commit tags and untagged images older than 14 days go, versioned images stay. Each package gives the calling repository the Admin role (Package settings → Manage Actions access). |
 | [`terragrunt`](.github/workflows/terragrunt.yml) | A Terragrunt repository's pipeline: each pull request plans every unit with the read-only identity and keeps the plan files; its merge into `main` applies exactly those plans (a direct push, a stale or expired plan applies nothing), then checks that nothing is left to apply. No key: GitHub's OIDC token, through Workload Identity Federation on GCP, a web identity token file on AWS (`aws-web-identity`), the azurerm provider's own OIDC on Azure. The workflow's header has the contract with the calling repository. |
 | [`release`](.github/workflows/release.yml) | A semantic-release release of images a previous job pushed to GHCR, in a job with a GHCR login, buildx and Trivy (the repository's own configuration promotes the images); a stable version then deletes the prereleases it supersedes, from GHCR, GitHub Releases and git. The workflow's header has the contract with the calling repository. |
+| [`gitops-release`](.github/workflows/gitops-release.yml) | The pull request that deploys a release on a GitOps repository: the release's tag in the values files that deploy it, on the component's own branch (`release/<component>`), so a later release updates the pull request waiting and a closed one skips its version. A draft while the pull request of a component that goes first is open; a rollback says so. Through a GitHub App installed on the GitOps repository only. The workflow's header has the contract with the calling repository. |
 
 ## Using them
 
@@ -99,6 +100,32 @@ release:
   with:
     packages: frontend
 ```
+
+The pull request that deploys each release, after the release job, and by hand for any other
+version (`workflow_dispatch` with a `tag` input, passed on as `tag`; empty, the latest release):
+
+```yaml
+deploy:
+  needs: release
+  if: needs.release.outputs.released != ''
+  permissions:
+    contents: read
+  uses: itauros-com/actions/.github/workflows/gitops-release.yml@v1.9.0
+  with:
+    repository: my-org/my-gitops
+    component: backend
+    tag: ${{ needs.release.outputs.released }}
+    # <file> <yq path>: a tag, or an image reference that ends in one.
+    values: |
+      values/backend.values.yaml .image.tag
+      values/worker.values.yaml .env.WORKER_IMAGE
+    client-id: ${{ vars.RELEASER_APP_CLIENT_ID }}
+  secrets:
+    private-key: ${{ secrets.RELEASER_APP_PRIVATE_KEY }}
+```
+
+A component deployed after another one sets `after: backend`: its pull request is a draft
+while the backend's is open.
 
 A Terragrunt repository's whole pipeline, the units under `live/` and the identity chosen by the
 root configuration (`TG_PLAN_ONLY=true` on the pull request's plan):
