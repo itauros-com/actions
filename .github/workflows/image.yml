@@ -1,0 +1,320 @@
+# Reusable: a multi-platform image on GHCR, each platform built natively on a runner of its own
+# architecture (no QEMU emulation), then joined into one image index under one tag.
+#
+#   plan   the tag (sha-<7 chars> of the commit, unless given), whether the image exists
+#          already (a commit built before, a re-run: nothing is built again), and the build
+#          matrix: one job per platform, on the runner of its architecture;
+#   build  each platform on its runner, pushed by digest (no tag), with its provenance and SBOM;
+#          its layers cached per architecture (GitHub Actions cache);
+#   merge  the digests joined into the index, tagged, with the index's annotations (GHCR links
+#          the package to the repository through org.opencontainers.image.source).
+#
+# The Dockerfile's RUN steps run on their own architecture. What a toolchain cross-compiles
+# without emulation (Go: GOOS/GOARCH) is better built once, outside the image, by a job of the
+# caller's that uploads it as an artifact: `artifact` puts it into the build context of every
+# platform, and the Dockerfile copies its platform's part (dist/${TARGETOS}_${TARGETARCH}/).
+#
+# With `push: false` (a pull request's check) each platform is only built, its cache read and
+# never written: a Dockerfile that breaks on one architecture shows before the merge.
+#
+# The caller grants `contents: read` and `packages: write`, also with push: false (a reusable
+# workflow's jobs cannot ask for more than their caller grants). Runners: GitHub's hosted ones by default; a self-hosted
+# pair (runs-on-amd64, runs-on-arm64) must have Docker's CLI with buildx, and, with
+# `buildkit-endpoint`, a BuildKit daemon there.
+name: image
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: The GHCR package, under the repository owner (ghcr.io/<owner>/<name>).
+        type: string
+        required: true
+      context:
+        description: The build context.
+        type: string
+        default: .
+      file:
+        description: The Dockerfile; empty, the context's Dockerfile.
+        type: string
+        default: ""
+      target:
+        description: The Dockerfile's stage to build; empty, its last.
+        type: string
+        default: ""
+      build-args:
+        description: The build arguments, one NAME=value per line.
+        type: string
+        default: ""
+      platforms:
+        description: The platforms, comma-separated (linux/amd64, linux/arm64).
+        type: string
+        default: linux/amd64,linux/arm64
+      runs-on-amd64:
+        description: The runner label for linux/amd64.
+        type: string
+        default: ubuntu-24.04
+      runs-on-arm64:
+        description: The runner label for linux/arm64.
+        type: string
+        default: ubuntu-24.04-arm
+      buildkit-endpoint:
+        description: A BuildKit daemon on each runner for buildx's remote driver (tcp://127.0.0.1:1234); empty, a builder of buildx's default driver.
+        type: string
+        default: ""
+      artifact:
+        description: An artifact of the calling run to download into the build context first (binaries the caller cross-compiled); empty, none.
+        type: string
+        default: ""
+      artifact-path:
+        description: Where the artifact goes, relative to the workspace; empty, the context.
+        type: string
+        default: ""
+      cache-scope:
+        description: The GitHub Actions cache scope, suffixed with the architecture; empty, the package's name.
+        type: string
+        default: ""
+      tag:
+        description: The image's tag; empty, sha-<7 chars> of the commit (git rev-parse --short=7).
+        type: string
+        default: ""
+      push:
+        description: Push the image; false, only build each platform.
+        type: boolean
+        default: true
+    outputs:
+      image:
+        description: The image, without its tag (ghcr.io/<owner>/<name>).
+        value: ${{ jobs.plan.outputs.image }}
+      tag:
+        description: Its tag.
+        value: ${{ jobs.plan.outputs.tag }}
+      built:
+        description: "'true' when this run pushed the image, 'false' when it existed already or push is false."
+        value: ${{ jobs.merge.outputs.built || 'false' }}
+      digest:
+        description: The image index's digest, also when it existed already; empty with push false.
+        value: ${{ jobs.merge.outputs.digest || jobs.plan.outputs.digest }}
+
+permissions: {}
+
+jobs:
+  plan:
+    runs-on: ${{ inputs.runs-on-amd64 }}
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image: ${{ steps.plan.outputs.image }}
+      tag: ${{ steps.plan.outputs.tag }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      build: ${{ steps.exists.outputs.build }}
+      digest: ${{ steps.exists.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+      # GHCR's names are lowercase; an organization's login need not be.
+      - id: plan
+        env:
+          OWNER: ${{ github.repository_owner }}
+          NAME: ${{ inputs.name }}
+          TAG: ${{ inputs.tag }}
+          PLATFORMS: ${{ inputs.platforms }}
+          AMD64: ${{ inputs.runs-on-amd64 }}
+          ARM64: ${{ inputs.runs-on-arm64 }}
+        run: |
+          image="ghcr.io/${OWNER,,}/$NAME"
+          tag=${TAG:-sha-$(git rev-parse --short=7 HEAD)}
+          IFS=, read -ra listed <<<"$PLATFORMS"
+          include='[]'
+          for platform in "${listed[@]}"; do
+            platform=${platform// /}
+            [ -n "$platform" ] || continue
+            case "$platform" in
+              linux/amd64) runner=$AMD64 ;;
+              linux/arm64) runner=$ARM64 ;;
+              *)
+                echo "::error::no runner for $platform: linux/amd64 and linux/arm64 only"
+                exit 1
+                ;;
+            esac
+            include=$(jq -c --arg p "$platform" --arg a "${platform#linux/}" --arg r "$runner" \
+              '. + [{platform: $p, arch: $a, "runs-on": $r}]' <<<"$include")
+          done
+          if [ "$include" = '[]' ]; then
+            echo "::error::no platform in platforms"
+            exit 1
+          fi
+          {
+            echo "image=$image"
+            echo "tag=$tag"
+            echo "matrix={\"include\":$include}"
+          } >>"$GITHUB_OUTPUT"
+      - if: inputs.push
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - if: inputs.push && inputs.buildkit-endpoint != ''
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver: remote
+          endpoint: ${{ inputs.buildkit-endpoint }}
+      - if: inputs.push && inputs.buildkit-endpoint == ''
+        uses: docker/setup-buildx-action@v4
+      # An image that exists already (the same commit built before: main after a fast-forward,
+      # a re-run) is kept as it is: the release ships those very bits.
+      - id: exists
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}:${{ steps.plan.outputs.tag }}
+          PUSH: ${{ inputs.push }}
+        run: |
+          if [ "$PUSH" != true ]; then
+            echo "build=true" >>"$GITHUB_OUTPUT"
+          elif manifest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' 2>/dev/null); then
+            digest=$(jq -r .digest <<<"$manifest")
+            echo "build=false" >>"$GITHUB_OUTPUT"
+            echo "digest=$digest" >>"$GITHUB_OUTPUT"
+            echo "\`$IMAGE\`, built before (\`$digest\`)" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >>"$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - if: inputs.artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ inputs.artifact-path != '' && inputs.artifact-path || inputs.context }}
+      - if: inputs.push
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - if: inputs.buildkit-endpoint != ''
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver: remote
+          endpoint: ${{ inputs.buildkit-endpoint }}
+      - if: inputs.buildkit-endpoint == ''
+        uses: docker/setup-buildx-action@v4
+      # A builder on another architecture would emulate: refuse it rather than build slowly.
+      - name: native builder
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          native=$(docker buildx inspect --bootstrap | sed -n 's/^Platforms:[[:space:]]*//p' | head -n1 | cut -d, -f1 | tr -d ' ')
+          if [ "$native" != "linux/$ARCH" ]; then
+            echo "::error::the builder's native platform is $native, not linux/$ARCH: the runner label maps to the wrong architecture"
+            exit 1
+          fi
+      - id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest
+        with:
+          images: ${{ needs.plan.outputs.image }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.file }}
+          target: ${{ inputs.target }}
+          platforms: ${{ matrix.platform }}
+          build-args: ${{ inputs.build-args }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # By digest, no tag: merge tags the index once every platform is there.
+          outputs: ${{ inputs.push && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.plan.outputs.image) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=${{ inputs.cache-scope != '' && inputs.cache-scope || inputs.name }}-${{ matrix.arch }}
+          cache-to: ${{ inputs.push && format('type=gha,mode=max,scope={0}-{1}', inputs.cache-scope != '' && inputs.cache-scope || inputs.name, matrix.arch) || '' }}
+          provenance: ${{ inputs.push && 'mode=max' || 'false' }}
+          sbom: ${{ inputs.push }}
+      - if: inputs.push
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - if: inputs.push
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-digests-${{ inputs.name }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [plan, build]
+    if: inputs.push && needs.plan.outputs.build == 'true'
+    runs-on: ${{ inputs.runs-on-amd64 }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      built: "true"
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-digests-${{ inputs.name }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - if: inputs.buildkit-endpoint != ''
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver: remote
+          endpoint: ${{ inputs.buildkit-endpoint }}
+      - if: inputs.buildkit-endpoint == ''
+        uses: docker/setup-buildx-action@v4
+      - id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ needs.plan.outputs.image }}
+          tags: type=raw,value=${{ needs.plan.outputs.tag }}
+      - id: merge
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          args=(--tag "$IMAGE:$TAG")
+          while IFS= read -r annotation; do
+            args+=(--annotation "$annotation")
+          done < <(jq -r '.annotations[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do
+            sources+=("$IMAGE@sha256:$digest")
+          done
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          {
+            echo "### \`$IMAGE:$TAG\`"
+            echo
+            echo "| Platform | |"
+            echo "|---|---|"
+            docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' |
+              jq -r '.manifests[] | select(.platform.architecture != "unknown") | "| \(.platform.os)/\(.platform.architecture) | `\(.digest)` |"'
+            echo
+            echo "Index: \`$digest\`"
+          } >>"$GITHUB_STEP_SUMMARY"

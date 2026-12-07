@@ -22,6 +22,7 @@ credential, nothing about a particular product or client.
 | [`ghcr-cleanup`](.github/workflows/ghcr-cleanup.yml) | The retention of a repository's GHCR images: per-commit tags and untagged images older than 14 days go, versioned images stay. Each package gives the calling repository the Admin role (Package settings → Manage Actions access). |
 | [`terragrunt`](.github/workflows/terragrunt.yml) | A Terragrunt repository's pipeline: each pull request plans every unit with the read-only identity and keeps the plan files; its merge into `main` applies exactly those plans (a direct push, a stale or expired plan applies nothing), then checks that nothing is left to apply. No key: GitHub's OIDC token, through Workload Identity Federation on GCP, a web identity token file on AWS (`aws-web-identity`), the azurerm provider's own OIDC on Azure. The workflow's header has the contract with the calling repository. |
 | [`release`](.github/workflows/release.yml) | A semantic-release release of images a previous job pushed to GHCR, in a job with a GHCR login, buildx and Trivy (the repository's own configuration promotes the images); a stable version then deletes the prereleases it supersedes, from GHCR, GitHub Releases and git. The workflow's header has the contract with the calling repository. |
+| [`image`](.github/workflows/image.yml) | A multi-platform image on GHCR (amd64 and arm64), each platform built natively on a runner of its architecture, never under QEMU, then joined into one index under the commit's tag; binaries a caller's job cross-compiled come in as an artifact. Provenance and SBOM per platform; an image that exists already is not rebuilt. The workflow's header has the contract with the calling repository. |
 | [`gitops-release`](.github/workflows/gitops-release.yml) | The pull request that deploys a release on a GitOps repository: the release's tag in the values files that deploy it, on the component's own branch (`release/<component>`), so a later release updates the pull request waiting and a closed one skips its version. A draft while the pull request of a component that goes first is open; a rollback says so. Through a GitHub App installed on the GitOps repository only. The workflow's header has the contract with the calling repository. |
 
 ## Using them
@@ -126,6 +127,35 @@ deploy:
 
 A component deployed after another one sets `after: backend`: its pull request is a draft
 while the backend's is open.
+
+An image for amd64 and arm64, each built on a runner of its own architecture (no QEMU), joined
+into one index tagged `sha-<7 chars>` (the commit's image, which the release then promotes).
+What a toolchain cross-compiles without emulation (Go) is compiled once by a job of the caller's
+and handed over as an artifact; the Dockerfile copies `dist/${TARGETOS}_${TARGETARCH}/`. Self-hosted
+runners name their pair:
+
+```yaml
+image:
+  needs: [binaries]
+  permissions:
+    contents: read
+    packages: write
+  uses: itauros-com/actions/.github/workflows/image.yml@v1.10.0
+  with:
+    name: backend
+    target: runtime
+    artifact: backend-dist # dist/linux_amd64/, dist/linux_arm64/
+    artifact-path: dist
+    build-args: APT_UPGRADE_RUN=${{ github.run_id }}-${{ github.run_attempt }}
+    runs-on-amd64: my-runners
+    runs-on-arm64: my-runners-arm
+    buildkit-endpoint: tcp://127.0.0.1:1234
+```
+
+`push: false` builds each platform without pushing (a pull request's check). An image that
+exists already under its tag (main after a fast-forward from develop, a re-run) is not built
+again: the release ships those very bits. Outputs: `image`, `tag`, `digest` (the index's),
+`built`.
 
 A Terragrunt repository's whole pipeline, the units under `live/` and the identity chosen by the
 root configuration (`TG_PLAN_ONLY=true` on the pull request's plan):
