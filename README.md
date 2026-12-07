@@ -131,8 +131,8 @@ while the backend's is open.
 An image for amd64 and arm64, each built on a runner of its own architecture (no QEMU), joined
 into one index tagged `sha-<7 chars>` (the commit's image, which the release then promotes).
 What a toolchain cross-compiles without emulation (Go) is compiled once by a job of the caller's
-and handed over as an artifact; the Dockerfile copies `dist/${TARGETOS}_${TARGETARCH}/`. Self-hosted
-runners name their pair:
+and handed over as an artifact; the Dockerfile copies `dist/${TARGETOS}_${TARGETARCH}/` with
+`COPY --chmod=0755` (an artifact keeps no file mode). Self-hosted runners name their pair:
 
 ```yaml
 image:

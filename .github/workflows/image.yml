@@ -13,6 +13,8 @@
 # without emulation (Go: GOOS/GOARCH) is better built once, outside the image, by a job of the
 # caller's that uploads it as an artifact: `artifact` puts it into the build context of every
 # platform, and the Dockerfile copies its platform's part (dist/${TARGETOS}_${TARGETARCH}/).
+# An artifact keeps no file mode: the Dockerfile makes the binaries executable
+# (COPY --chmod=0755).
 #
 # With `push: false` (a pull request's check) each platform is only built, its cache read and
 # never written: a Dockerfile that breaks on one architecture shows before the merge.
